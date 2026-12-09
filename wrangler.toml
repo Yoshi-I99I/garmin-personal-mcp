@@ -1,4 +1,4 @@
-name = "garmin-mcp"
+name = "garmin-personal-mcp"
 main = "src/index.js"
 compatibility_date = "2025-09-01"
 
