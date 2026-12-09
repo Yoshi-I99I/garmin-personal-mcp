@@ -7,4 +7,4 @@ binding = "OAUTH_KV"
 id = "39db5f3d05434f9ab55a714226a3d387"
 
 [vars]
-TIMEZONE = "Europe/Berlin”
+TIMEZONE = "Europe/Berlin"
