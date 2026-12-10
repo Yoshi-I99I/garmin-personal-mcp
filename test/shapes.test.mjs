@@ -147,4 +147,11 @@ assert.ok(r.missing.includes('hrv'));
 assert.equal(r.errors[0].part, 'hrv');
 assert.equal(r.rows[0].resting_hr_bpm, 52);
 
+// a misspelled column is an error that names the real columns, not a silent null
+const bad = await worker.fetch(new Request('https://x.dev/mcp', {method: 'POST', headers: {authorization: 'Bearer ' + tok},
+  body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'tools/call', params: {name: 'garmin_steps', arguments: {...R, fields: ['date', 'restingHeartRate']}}})}), env);
+const br = (await bad.json()).result;
+assert.equal(br.isError, true);
+assert.match(br.content[0].text, /Unknown column: restingHeartRate\. Columns in this answer: date, steps/);
+
 console.log('SHAPE TESTS PASSED');

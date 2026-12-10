@@ -627,6 +627,15 @@ const localTime = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', '
 function pick(rows, fields) {
   if (!Array.isArray(fields) || !fields.length) return rows;
   const keep = fields.map(String);
+  if (rows.length) {
+    // A misspelled column would silently come back empty: say so instead.
+    const known = new Set(rows.flatMap((r) => Object.keys(r)));
+    const bad = keep.filter((k) => !known.has(k));
+    if (bad.length) {
+      const list = [...known];
+      throw userErr(`Unknown column${bad.length > 1 ? 's' : ''}: ${bad.join(', ')}. Columns in this answer: ${list.slice(0, 150).join(', ')}${list.length > 150 ? ', ...' : ''}.`);
+    }
+  }
   return rows.map((r) => Object.fromEntries(keep.map((k) => [k, r[k] === undefined ? null : r[k]])));
 }
 const rangeSchema = (extra = {}, required = []) => ({
@@ -839,7 +848,7 @@ const TOOLS = [
   {
     name: 'garmin_readiness',
     title: 'Readiness check',
-    description: 'Everything for a daily training go / no-go check in one call: last night\'s HRV and the 7-day average against the personal baseline, resting heart rate against its median over the previous days, sleep of the last 3 nights, Body Battery, stress, and Garmin training load of the last 7 days against the 28-day weekly average, plus the last 7 days of activities. Gives measured values and differences only, no verdict. Missing values are null and listed in missing.',
+    description: 'Use this first for any daily readiness, recovery or go / no-go check, instead of combining the single tools. Everything for that check in one call: last night\'s HRV and the 7-day average against the personal baseline, resting heart rate against its median over the previous days, sleep of the last 3 nights, Body Battery, stress, and Garmin training load of the last 7 days against the 28-day weekly average, plus the last 7 days of activities. Gives measured values and differences only, no verdict. Missing values are null and listed in missing.',
     inputSchema: {type: 'object', properties: {
       date: dayArg('Day to check, YYYY-MM-DD. Defaults to today.'),
       baseline_days: {type: 'integer', minimum: 7, maximum: 90, description: 'Days before the check day used for the resting heart-rate and stress baseline (default 30).'},
