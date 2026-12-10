@@ -103,11 +103,12 @@ Claude so it picks them up.
 ## Tools
 
 Each tool reads one part of Garmin's Personal API. Together they cover every
-endpoint in it.
+endpoint in it. The readiness check combines several of them in one call.
 
 | Tool | Returns |
 | --- | --- |
-| Activities | Activities in a date range: distance, time, pace, heart rate, time in each heart-rate zone, training effect and load. Takes Garmin's search filters. |
+| Activities | Activities in a date range: distance, time, pace, heart rate, time in each heart-rate zone, training effect and load. Rides with a power meter also get normalized power, best efforts (5 s to 60 min), work in kJ, TSS, IF, the FTP Garmin used and cadence in rpm. Takes Garmin's search filters. |
+| Readiness check | One call for a daily go / no-go check: HRV against your baseline, resting heart rate against its recent median, the last 3 nights of sleep, Body Battery, stress, and training load of the last 7 days against the 28-day average. Measured values and differences only, no verdict. |
 | Activity details | One activity in full, with laps and splits |
 | Activity workouts | The structured workout you followed in an activity, step by step |
 | Activity file (FIT) | The original file your watch recorded, as a download |

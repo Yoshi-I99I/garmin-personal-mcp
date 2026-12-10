@@ -183,14 +183,14 @@ assert.equal(res.isError, true);
 
 // 8b. every named tool
 const listed = (await rpc({jsonrpc: '2.0', id: 2, method: 'tools/list'})).body.result.tools;
-assert.equal(listed.length, 26);
+assert.equal(listed.length, 27);
 assert.ok(!listed.some((t) => t.name === 'garmin_api'));
 assert.ok(listed.every((t) => t.title && t.annotations.readOnlyHint));
 const D1 = {date: '2026-11-04'}, R = {start_date: '2026-10-01', end_date: '2026-11-04'}, A = {activity_id: 42};
 const plan = {garmin_steps: R, garmin_stress: R, garmin_hydration: R, garmin_body_battery: {start_date: '2026-11-03', end_date: '2026-11-04'}, garmin_heart_rate_day: D1,
   garmin_hrv_readings: D1, garmin_spo2_day: D1, garmin_sleep_night: D1, garmin_day_details: D1, garmin_weight_summary: R, garmin_weight_goal: D1,
   garmin_wellness_activities: R, garmin_activity_workouts: A, garmin_activity_file: A, garmin_nutrition: D1, garmin_profile_settings: {},
-  garmin_menstrual_summary: D1, garmin_menstrual_day: D1};
+  garmin_menstrual_summary: D1, garmin_menstrual_day: D1, garmin_readiness: D1};
 let ok = 0;
 for (const [name, args] of Object.entries(plan)) {
   const r = await callTool(name, args);
