@@ -103,8 +103,8 @@ assert.deepEqual(r.rows[0], {date: '2025-03-10', steps: 8000, distance_m: 6400, 
 
 r = await call('garmin_activities', {start_date: '2025-02-11', end_date: '2025-03-10'});
 const ride = r.rows.find((x) => x.activity_id === 1);
-assert.deepEqual([ride.avg_power_w, ride.normalized_power_w, ride.max_power_w, ride.max_avg_power_20min_w, ride.work_kj, ride.training_stress_score, ride.intensity_factor, ride.ftp_used_w,
-  ride.avg_bike_cadence_rpm, ride.max_bike_cadence_rpm, ride.max_speed_kmh, ride.power_left_balance_pct], [210, 228, 410, 243, 756, 71.4, 0.844, 270, 90, 112, 45, 49.2]);
+assert.deepEqual([ride.avg_power_w, ride.normalized_power_w, ride.max_power_w, ride.max_avg_power_20min_w, ride.work_kj, ride.training_stress_score, ride.intensity_factor,
+  ride.avg_bike_cadence_rpm, ride.max_bike_cadence_rpm, ride.max_speed_kmh, ride.power_left_balance_pct], [210, 228, 410, 243, 756, 71.4, 0.844, 90, 112, 45, 49.2]);
 assert.equal(r.rows.find((x) => x.activity_id === 2).normalized_power_w, null);
 
 r = await call('garmin_readiness', {date: '2025-03-10', baseline_days: 7});
@@ -146,5 +146,12 @@ assert.equal(r.rows[0].hrv_7d_avg_ms, null);
 assert.ok(r.missing.includes('hrv'));
 assert.equal(r.errors[0].part, 'hrv');
 assert.equal(r.rows[0].resting_hr_bpm, 52);
+
+// a misspelled column is an error that names the real columns, not a silent null
+const bad = await worker.fetch(new Request('https://x.dev/mcp', {method: 'POST', headers: {authorization: 'Bearer ' + tok},
+  body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'tools/call', params: {name: 'garmin_steps', arguments: {...R, fields: ['date', 'restingHeartRate']}}})}), env);
+const br = (await bad.json()).result;
+assert.equal(br.isError, true);
+assert.match(br.content[0].text, /Unknown column: restingHeartRate\. Columns in this answer: date, steps/);
 
 console.log('SHAPE TESTS PASSED');

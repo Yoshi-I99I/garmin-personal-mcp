@@ -523,6 +523,8 @@ function slimActivity(a) {
   const type = (a.activityType && a.activityType.typeKey) || null;
   const sp = Number(a.averageSpeed) || null;
   const footSport = /running|walking|hiking|trail/.test(type || '');
+  const bike = /cycling|ride|biking|bmx/.test(type || '');
+  const avgW = Number(a.avgPower), dur = Number(a.duration);
   return {
     activity_id: a.activityId ?? null,
     name: a.activityName ?? null,
@@ -558,10 +560,9 @@ function slimActivity(a) {
     max_avg_power_5min_w: rnd(a.maxAvgPower_300, 0),
     max_avg_power_20min_w: rnd(a.maxAvgPower_1200, 0),
     max_avg_power_60min_w: rnd(a.maxAvgPower_3600, 0),
-    work_kj: a.totalWork == null || isNaN(Number(a.totalWork)) ? null : rnd(Number(a.totalWork) / 1000, 0),
+    work_kj: bike && avgW > 0 && dur > 0 ? rnd((avgW * dur) / 1000, 0) : null,
     training_stress_score: rnd(a.trainingStressScore, 1),
     intensity_factor: rnd(a.intensityFactor, 3),
-    ftp_used_w: rnd(a.functionalThresholdPower ?? a.ftp, 0),
     power_left_balance_pct: rnd(a.avgLeftBalance, 1),
     avg_bike_cadence_rpm: rnd(a.averageBikingCadenceInRevPerMinute, 0),
     max_bike_cadence_rpm: rnd(a.maxBikingCadenceInRevPerMinute, 0),
@@ -626,6 +627,15 @@ const localTime = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', '
 function pick(rows, fields) {
   if (!Array.isArray(fields) || !fields.length) return rows;
   const keep = fields.map(String);
+  if (rows.length) {
+    // A misspelled column would silently come back empty: say so instead.
+    const known = new Set(rows.flatMap((r) => Object.keys(r)));
+    const bad = keep.filter((k) => !known.has(k));
+    if (bad.length) {
+      const list = [...known];
+      throw userErr(`Unknown column${bad.length > 1 ? 's' : ''}: ${bad.join(', ')}. Columns in this answer: ${list.slice(0, 150).join(', ')}${list.length > 150 ? ', ...' : ''}.`);
+    }
+  }
   return rows.map((r) => Object.fromEntries(keep.map((k) => [k, r[k] === undefined ? null : r[k]])));
 }
 const rangeSchema = (extra = {}, required = []) => ({
@@ -781,7 +791,7 @@ const TOOLS = [
   {
     name: 'garmin_activities',
     title: 'Activities',
-    description: 'List recorded activities (runs, walks, rides, swims, ...) between two dates with distance, time, pace, heart rate, seconds in each heart-rate zone, training effect, training load and VO2 max. Rides with a power meter also get normalized power, max and best-effort power (5 s to 60 min), work (kJ), TSS, intensity factor, the FTP Garmin used, left/right balance and cadence (rpm); these are null when Garmin has no value. Default: last 28 days. Max 366 days, 500 activities.',
+    description: 'List recorded activities (runs, walks, rides, swims, ...) between two dates with distance, time, pace, heart rate, seconds in each heart-rate zone, training effect, training load and VO2 max. Rides with a power meter also get normalized power, max and best-effort power (5 s to 60 min), work (kJ, from average power x duration), TSS, intensity factor, left/right balance and cadence (rpm); these are null when Garmin has no value. Default: last 28 days. Max 366 days, 500 activities.',
     inputSchema: rangeSchema({
       activity_type: {type: 'string', description: 'Optional Garmin parent type key, e.g. running, cycling, walking, swimming.'},
       limit: {type: 'integer', minimum: 1, maximum: 500, description: 'Max activities to return (default 200).'},
@@ -818,7 +828,7 @@ const TOOLS = [
         rows.push(...list.map(slimActivity));
         if (list.length < want) break;
       }
-      return {rows: pick(rows, args.fields), start_date: start, end_date: end, notes: 'GPS coordinates and social fields are removed. Power, TSS and IF are Garmin\'s own figures, based on the FTP in ftp_used_w; avg_power_w on runs is running power.'};
+      return {rows: pick(rows, args.fields), start_date: start, end_date: end, notes: 'GPS coordinates and social fields are removed. Power, TSS and IF are Garmin\'s own figures, based on the FTP set in Garmin (garmin_activity shows it as functionalThresholdPower). work_kj is computed for rides as average power x duration. avg_power_w on runs is running power.'};
     },
   },
   {
@@ -838,7 +848,7 @@ const TOOLS = [
   {
     name: 'garmin_readiness',
     title: 'Readiness check',
-    description: 'Everything for a daily training go / no-go check in one call: last night\'s HRV and the 7-day average against the personal baseline, resting heart rate against its median over the previous days, sleep of the last 3 nights, Body Battery, stress, and Garmin training load of the last 7 days against the 28-day weekly average, plus the last 7 days of activities. Gives measured values and differences only, no verdict. Missing values are null and listed in missing.',
+    description: 'Use this first for any daily readiness, recovery or go / no-go check, instead of combining the single tools. Everything for that check in one call: last night\'s HRV and the 7-day average against the personal baseline, resting heart rate against its median over the previous days, sleep of the last 3 nights, Body Battery, stress, and Garmin training load of the last 7 days against the 28-day weekly average, plus the last 7 days of activities. Gives measured values and differences only, no verdict. Missing values are null and listed in missing.',
     inputSchema: {type: 'object', properties: {
       date: dayArg('Day to check, YYYY-MM-DD. Defaults to today.'),
       baseline_days: {type: 'integer', minimum: 7, maximum: 90, description: 'Days before the check day used for the resting heart-rate and stress baseline (default 30).'},
