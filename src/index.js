@@ -551,6 +551,21 @@ function slimActivity(a) {
     avg_cadence_spm: rnd(a.averageRunningCadenceInStepsPerMinute, 1),
     avg_stride_length_cm: rnd(a.avgStrideLength, 1),
     avg_power_w: rnd(a.avgPower, 0),
+    normalized_power_w: rnd(a.normPower, 0),
+    max_power_w: rnd(a.maxPower, 0),
+    max_avg_power_5s_w: rnd(a.maxAvgPower_5, 0),
+    max_avg_power_1min_w: rnd(a.maxAvgPower_60, 0),
+    max_avg_power_5min_w: rnd(a.maxAvgPower_300, 0),
+    max_avg_power_20min_w: rnd(a.maxAvgPower_1200, 0),
+    max_avg_power_60min_w: rnd(a.maxAvgPower_3600, 0),
+    work_kj: a.totalWork == null || isNaN(Number(a.totalWork)) ? null : rnd(Number(a.totalWork) / 1000, 0),
+    training_stress_score: rnd(a.trainingStressScore, 1),
+    intensity_factor: rnd(a.intensityFactor, 3),
+    ftp_used_w: rnd(a.functionalThresholdPower ?? a.ftp, 0),
+    power_left_balance_pct: rnd(a.avgLeftBalance, 1),
+    avg_bike_cadence_rpm: rnd(a.averageBikingCadenceInRevPerMinute, 0),
+    max_bike_cadence_rpm: rnd(a.maxBikingCadenceInRevPerMinute, 0),
+    max_speed_kmh: Number(a.maxSpeed) > 0 ? rnd(Number(a.maxSpeed) * 3.6, 1) : null,
     steps: a.steps ?? null,
     moderate_intensity_min: a.moderateIntensityMinutes ?? null,
     vigorous_intensity_min: a.vigorousIntensityMinutes ?? null,
@@ -641,13 +656,132 @@ function activityFilters(f) {
   return out;
 }
 
+// ---------- readiness check ----------
+
+const median = (xs) => {
+  const v = xs.filter((x) => typeof x === 'number' && !isNaN(x)).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const m = Math.floor(v.length / 2);
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+};
+const mean = (xs) => {
+  const v = xs.filter((x) => typeof x === 'number' && !isNaN(x));
+  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+};
+const num = (v) => (v == null || v === '' || isNaN(Number(v)) ? null : Number(v));
+const dayOf = (s) => String(s || '').slice(0, 10);
+
+// Everything a daily go / no-go check needs, from four Garmin calls run side by side.
+// It only measures and compares; the verdict is left to the assistant.
+async function readiness(args, env) {
+  const date = oneDay(args, env);
+  const baseDays = Math.min(Math.max(Number(args.baseline_days) || 30, 7), 90);
+  const back = (n) => isoDay(dayMs(date) - n * DAY);
+  const parts = {
+    hrv: () => garmin(env, `/hrv-service/hrv/daily/${back(6)}/${date}`),
+    daily: () => garmin(env, '/usersummary-service/v2/dailysummaries', {startDate: back(baseDays), endDate: date}),
+    sleep: () => garmin(env, '/sleep-service/sleep/dailySleepSummariesByDate', {startDate: back(6), endDate: date}),
+    activities: () => garmin(env, '/activitylist-service/activities/search/activities', {startDate: back(27), endDate: date, start: 0, limit: 100, sortOrder: 'desc', excludeChildren: false}),
+  };
+  const names = Object.keys(parts);
+  const settled = await Promise.allSettled(names.map((n) => parts[n]()));
+  const got = {}, failed = [];
+  settled.forEach((r, i) => { if (r.status === 'fulfilled') got[names[i]] = r.value; else failed.push({part: names[i], error: r.reason}); });
+  if (failed.length === names.length) throw failed[0].error;
+  const missing = [];
+  const errors = failed.map((f) => ({part: f.part, error: f.error instanceof UserError ? f.error.message : 'Garmin request failed.'}));
+
+  // HRV
+  const hrvList = (got.hrv && Array.isArray(got.hrv.hrvSummaries) ? got.hrv.hrvSummaries : []).slice().sort((a, b) => String(a.calendarDate).localeCompare(String(b.calendarDate)));
+  const h = hrvList.filter((x) => x.calendarDate <= date).at(-1) || null;
+  const hLow = h && h.baseline ? num(h.baseline.balancedLow) : null, hHigh = h && h.baseline ? num(h.baseline.balancedUpper) : null;
+  const hWeek = h ? num(h.weeklyAvg) : null, hNight = h ? num(h.lastNightAvg) : null;
+  const band = (v) => (v == null || hLow == null || hHigh == null ? null : v < hLow ? 'below' : v > hHigh ? 'above' : 'within');
+  if (!h) missing.push('hrv');
+  else if (h.calendarDate !== date) missing.push('hrv_last_night');
+
+  // Resting heart rate, stress, Body Battery from daily summaries
+  const dl = got.daily && Array.isArray(got.daily.data) ? got.daily.data : Array.isArray(got.daily) ? got.daily : [];
+  const dmap = new Map(dl.map((d) => [d.calendarDate, d]));
+  const rhrOf = (d) => (d ? num(d.heartRate ? d.heartRate.restingValue : null) ?? num(d.restingHeartRate) : null);
+  let rhrDate = date, rhr = rhrOf(dmap.get(date));
+  if (rhr == null) { rhrDate = back(1); rhr = rhrOf(dmap.get(rhrDate)); }
+  const rhrBase = median(dl.filter((d) => d.calendarDate < rhrDate).map(rhrOf));
+  if (rhr == null) missing.push('resting_hr');
+  if (rhrBase == null) missing.push('resting_hr_baseline');
+  const stressOf = (d) => (d ? num(d.stress ? d.stress.avgLevel : null) ?? num(d.averageStressLevel) : null);
+  const bbOf = (d, k) => (d && d.bodyBattery ? num(d.bodyBattery[k]) : null);
+  const today = dmap.get(date), yday = dmap.get(back(1));
+  const stressBase = mean(dl.filter((d) => d.calendarDate < date).map(stressOf));
+
+  // Sleep, dated by wake-up day
+  const nights = (Array.isArray(got.sleep) ? got.sleep : []).filter((n) => n.calendarDate <= date)
+    .sort((a, b) => String(b.calendarDate).localeCompare(String(a.calendarDate)))
+    .map((n) => ({date: n.calendarDate, sleep_h: n.sleepTimeSeconds == null ? null : rnd(n.sleepTimeSeconds / 3600, 2), sleep_score: n.sleepScores && n.sleepScores.overall ? n.sleepScores.overall.value ?? null : null,
+      deep_h: n.deepSleepSeconds == null ? null : rnd(n.deepSleepSeconds / 3600, 2), rem_h: n.remSleepSeconds == null ? null : rnd(n.remSleepSeconds / 3600, 2), avg_sleep_stress: rnd(n.avgSleepStress, 0)}));
+  const lastNight = nights.find((n) => n.date === date) || null;
+  const last3 = nights.slice(0, 3).filter((n) => n.sleep_h != null);
+  if (!lastNight) missing.push('sleep_last_night');
+
+  // Training load: last 7 days against the 28-day weekly average
+  const acts = (Array.isArray(got.activities) ? got.activities : []).map(slimActivity).filter((a) => dayOf(a.start_local) <= date);
+  const in7 = acts.filter((a) => dayOf(a.start_local) >= back(6));
+  const sumLoad = (xs) => xs.reduce((t, a) => t + (a.training_load || 0), 0);
+  const load7 = sumLoad(in7), load28 = sumLoad(acts), weekly28 = load28 / 4;
+  const activeDays = new Set(in7.map((a) => dayOf(a.start_local)));
+  const noLoad = acts.filter((a) => a.training_load == null).length;
+  if (got.activities !== undefined && !acts.length) missing.push('activities_28d');
+
+  const row = {
+    date,
+    hrv_last_night_ms: h && h.calendarDate === date ? hNight : null,
+    hrv_7d_avg_ms: hWeek,
+    hrv_baseline_low_ms: hLow,
+    hrv_baseline_high_ms: hHigh,
+    hrv_7d_vs_baseline: band(hWeek),
+    hrv_last_night_vs_baseline: h && h.calendarDate === date ? band(hNight) : null,
+    hrv_last_night_vs_7d_pct: h && h.calendarDate === date && hNight != null && hWeek ? rnd((hNight / hWeek - 1) * 100, 1) : null,
+    hrv_status: h ? h.status ?? null : null,
+    resting_hr_bpm: rhr,
+    resting_hr_date: rhr == null ? null : rhrDate,
+    resting_hr_baseline_bpm: rhrBase == null ? null : rnd(rhrBase, 1),
+    resting_hr_delta_bpm: rhr != null && rhrBase != null ? rnd(rhr - rhrBase, 1) : null,
+    sleep_last_night_h: lastNight ? lastNight.sleep_h : null,
+    sleep_score_last_night: lastNight ? lastNight.sleep_score : null,
+    sleep_3_nights_avg_h: last3.length ? rnd(mean(last3.map((n) => n.sleep_h)), 2) : null,
+    nights_under_7h_of_last_3: last3.length ? last3.filter((n) => n.sleep_h < 7).length : null,
+    body_battery_high_today: bbOf(today, 'maxValue'),
+    body_battery_low_yesterday: bbOf(yday, 'minValue'),
+    stress_avg_yesterday: stressOf(yday),
+    stress_avg_baseline: stressBase == null ? null : rnd(stressBase, 1),
+    training_load_7d: got.activities === undefined ? null : rnd(load7, 0),
+    training_load_28d_weekly_avg: got.activities === undefined ? null : rnd(weekly28, 0),
+    training_load_ratio_7d_to_28d: got.activities === undefined || !weekly28 ? null : rnd(load7 / weekly28, 2),
+    activities_7d: got.activities === undefined ? null : in7.length,
+    training_hours_7d: got.activities === undefined ? null : rnd(in7.reduce((t, a) => t + (a.duration_s || 0), 0) / 3600, 1),
+    rest_days_7d: got.activities === undefined ? null : 7 - activeDays.size,
+    last_activity_date: acts.length ? dayOf(acts.map((a) => a.start_local).sort().at(-1)) : null,
+  };
+  const recent = in7.sort((a, b) => String(a.start_local).localeCompare(String(b.start_local))).map((a) => ({
+    start_local: a.start_local, type: a.type, name: a.name, duration_min: a.duration_s == null ? null : rnd(a.duration_s / 60, 0), training_load: a.training_load,
+    aerobic_te: a.aerobic_training_effect, anaerobic_te: a.anaerobic_training_effect, avg_hr_bpm: a.avg_hr_bpm, normalized_power_w: a.normalized_power_w, training_stress_score: a.training_stress_score}));
+  const notes = [
+    `Resting heart-rate baseline: median of the ${baseDays} days before ${rhrDate}. Stress baseline: mean of the same window.`,
+    'Training load is Garmin\'s own per-activity load; the ratio compares the last 7 days with the weekly average of the last 28 days (both include the last 7 days).',
+    'Sleep and HRV are dated by the day you woke up. Garmin\'s Personal API has no Training Readiness or Training Status, so neither is included.',
+  ];
+  if (noLoad) notes.push(`${noLoad} activit${noLoad === 1 ? 'y has' : 'ies have'} no Garmin training load and count as 0.`);
+  if (acts.length >= 100) notes.push('More than 100 activities in 28 days; only the latest 100 are counted.');
+  return {rows: [row], recent_nights: nights.slice(0, 3), recent_activities: recent, missing, errors, notes, baseline_days: baseDays};
+}
+
 // ---------- tools ----------
 
 const TOOLS = [
   {
     name: 'garmin_activities',
     title: 'Activities',
-    description: 'List recorded activities (runs, walks, rides, swims, ...) between two dates with distance, time, pace, heart rate, seconds in each heart-rate zone, training effect, training load and VO2 max. Default: last 28 days. Max 366 days, 500 activities.',
+    description: 'List recorded activities (runs, walks, rides, swims, ...) between two dates with distance, time, pace, heart rate, seconds in each heart-rate zone, training effect, training load and VO2 max. Rides with a power meter also get normalized power, max and best-effort power (5 s to 60 min), work (kJ), TSS, intensity factor, the FTP Garmin used, left/right balance and cadence (rpm); these are null when Garmin has no value. Default: last 28 days. Max 366 days, 500 activities.',
     inputSchema: rangeSchema({
       activity_type: {type: 'string', description: 'Optional Garmin parent type key, e.g. running, cycling, walking, swimming.'},
       limit: {type: 'integer', minimum: 1, maximum: 500, description: 'Max activities to return (default 200).'},
@@ -684,7 +818,7 @@ const TOOLS = [
         rows.push(...list.map(slimActivity));
         if (list.length < want) break;
       }
-      return {rows: pick(rows, args.fields), start_date: start, end_date: end, notes: 'GPS coordinates and social fields are removed.'};
+      return {rows: pick(rows, args.fields), start_date: start, end_date: end, notes: 'GPS coordinates and social fields are removed. Power, TSS and IF are Garmin\'s own figures, based on the FTP in ftp_used_w; avg_power_w on runs is running power.'};
     },
   },
   {
@@ -700,6 +834,16 @@ const TOOLS = [
       const splits = Array.isArray(a.splitSummaries) ? a.splitSummaries.map((s) => flatten(s, '', {}, 0, re)) : [];
       return {rows: [flatten(a, '', {}, 0, re)], splits};
     },
+  },
+  {
+    name: 'garmin_readiness',
+    title: 'Readiness check',
+    description: 'Everything for a daily training go / no-go check in one call: last night\'s HRV and the 7-day average against the personal baseline, resting heart rate against its median over the previous days, sleep of the last 3 nights, Body Battery, stress, and Garmin training load of the last 7 days against the 28-day weekly average, plus the last 7 days of activities. Gives measured values and differences only, no verdict. Missing values are null and listed in missing.',
+    inputSchema: {type: 'object', properties: {
+      date: dayArg('Day to check, YYYY-MM-DD. Defaults to today.'),
+      baseline_days: {type: 'integer', minimum: 7, maximum: 90, description: 'Days before the check day used for the resting heart-rate and stress baseline (default 30).'},
+    }, additionalProperties: false},
+    run: readiness,
   },
   {
     name: 'garmin_daily_summary',

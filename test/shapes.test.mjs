@@ -27,6 +27,25 @@ const fake = {
     {summaryDate: '2025-03-10', numOfWeightEntries: 1, minWeight: 80600, maxWeight: 80600, latestWeight: {weight: 80600}}], totalAverage: {weight: 80400}},
   '/usersummary-service/stats/stress/daily/2025-03-10/2025-03-11': [{calendarDate: '2025-03-10', values: {highStressDuration: 600, lowStressDuration: 20000, overallStressLevel: 20, restStressDuration: 40000, mediumStressDuration: 5000}}],
   '/usersummary-service/stats/steps/daily/2025-03-10/2025-03-11': [{calendarDate: '2025-03-10', totalSteps: 8000, totalDistance: 6400, stepGoal: 10000}],
+  // readiness check for 2025-03-10 (HRV/sleep dated by wake-up day)
+  '/hrv-service/hrv/daily/2025-03-04/2025-03-10': {hrvSummaries: [
+    {calendarDate: '2025-03-09', lastNightAvg: 60, weeklyAvg: 56, baseline: {balancedLow: 50, balancedUpper: 62}, status: 'BALANCED'},
+    {calendarDate: '2025-03-10', lastNightAvg: 45, weeklyAvg: 48, baseline: {balancedLow: 50, balancedUpper: 62}, status: 'UNBALANCED'}]},
+  '/usersummary-service/v2/dailysummaries': {data: [
+    ...['2025-03-06', '2025-03-07', '2025-03-08'].map((d, i) => ({calendarDate: d, heartRate: {restingValue: 50 + i}, stress: {avgLevel: 20}, bodyBattery: {maxValue: 80, minValue: 20}})),
+    {calendarDate: '2025-03-09', heartRate: {restingValue: 52}, stress: {avgLevel: 40}, bodyBattery: {maxValue: 75, minValue: 15}},
+    {calendarDate: '2025-03-10', heartRate: {restingValue: 56}, stress: {avgLevel: 25}, bodyBattery: {maxValue: 60, minValue: 55}}]},
+  '/sleep-service/sleep/dailySleepSummariesByDate': [
+    {calendarDate: '2025-03-08', sleepTimeSeconds: 28800, sleepScores: {overall: {value: 85}}},
+    {calendarDate: '2025-03-09', sleepTimeSeconds: 25200, sleepScores: {overall: {value: 75}}},
+    {calendarDate: '2025-03-10', sleepTimeSeconds: 21600, deepSleepSeconds: 3600, sleepScores: {overall: {value: 60}}}],
+  '/activitylist-service/activities/search/activities': [
+    {activityId: 1, activityName: 'Sweet Spot', activityType: {typeKey: 'virtual_ride'}, startTimeLocal: '2025-03-09 18:00:00', duration: 3600, activityTrainingLoad: 120,
+      avgPower: 210, normPower: 228, maxPower: 410, maxAvgPower_1200: 243, totalWork: 756000, trainingStressScore: 71.4, intensityFactor: 0.8444, functionalThresholdPower: 270,
+      averageBikingCadenceInRevPerMinute: 89.6, maxBikingCadenceInRevPerMinute: 112, maxSpeed: 12.5, avgLeftBalance: 49.2},
+    {activityId: 2, activityName: 'Padel', activityType: {typeKey: 'padel'}, startTimeLocal: '2025-03-06 19:00:00', duration: 5400, activityTrainingLoad: 80},
+    {activityId: 3, activityName: 'Gravel', activityType: {typeKey: 'gravel_cycling'}, startTimeLocal: '2025-02-20 10:00:00', duration: 7200, activityTrainingLoad: 200},
+    {activityId: 4, activityName: 'Walk', activityType: {typeKey: 'walking'}, startTimeLocal: '2025-02-15 10:00:00', duration: 1800}],
 };
 globalThis.fetch = async (url) => {
   const u = new URL(url);
@@ -81,5 +100,51 @@ assert.deepEqual(r.rows[0], {date: '2025-03-10', stress_level: 20, rest_s: 40000
 
 r = await call('garmin_steps', R);
 assert.deepEqual(r.rows[0], {date: '2025-03-10', steps: 8000, distance_m: 6400, goal: 10000});
+
+r = await call('garmin_activities', {start_date: '2025-02-11', end_date: '2025-03-10'});
+const ride = r.rows.find((x) => x.activity_id === 1);
+assert.deepEqual([ride.avg_power_w, ride.normalized_power_w, ride.max_power_w, ride.max_avg_power_20min_w, ride.work_kj, ride.training_stress_score, ride.intensity_factor, ride.ftp_used_w,
+  ride.avg_bike_cadence_rpm, ride.max_bike_cadence_rpm, ride.max_speed_kmh, ride.power_left_balance_pct], [210, 228, 410, 243, 756, 71.4, 0.844, 270, 90, 112, 45, 49.2]);
+assert.equal(r.rows.find((x) => x.activity_id === 2).normalized_power_w, null);
+
+r = await call('garmin_readiness', {date: '2025-03-10', baseline_days: 7});
+const q = r.rows[0];
+assert.equal(q.hrv_last_night_ms, 45);
+assert.equal(q.hrv_7d_avg_ms, 48);
+assert.equal(q.hrv_7d_vs_baseline, 'below');
+assert.equal(q.hrv_last_night_vs_7d_pct, -6.3);
+assert.equal(q.hrv_status, 'UNBALANCED');
+assert.equal(q.resting_hr_bpm, 56);
+assert.equal(q.resting_hr_baseline_bpm, 51.5); // median of 50, 51, 52, 52
+assert.equal(q.resting_hr_delta_bpm, 4.5);
+assert.equal(q.sleep_last_night_h, 6);
+assert.equal(q.sleep_score_last_night, 60);
+assert.equal(q.sleep_3_nights_avg_h, 7);
+assert.equal(q.nights_under_7h_of_last_3, 1);
+assert.equal(q.body_battery_high_today, 60);
+assert.equal(q.body_battery_low_yesterday, 15);
+assert.equal(q.stress_avg_yesterday, 40);
+assert.equal(q.training_load_7d, 200);
+assert.equal(q.training_load_28d_weekly_avg, 100); // 400 / 4
+assert.equal(q.training_load_ratio_7d_to_28d, 2);
+assert.equal(q.activities_7d, 2);
+assert.equal(q.training_hours_7d, 2.5);
+assert.equal(q.rest_days_7d, 5);
+assert.equal(q.last_activity_date, '2025-03-09');
+assert.deepEqual(r.recent_activities.map((a) => a.name), ['Padel', 'Sweet Spot']);
+assert.equal(r.recent_activities[1].normalized_power_w, 228);
+assert.equal(r.recent_nights[0].date, '2025-03-10');
+assert.deepEqual(r.missing, []);
+assert.ok(r.notes.some((n) => /1 activity has no Garmin training load/.test(n)));
+
+// one part failing still answers, and says what is missing
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url) => (new URL(url).pathname.startsWith('/hrv-service/') ? new Response('boom', {status: 500}) : realFetch(url));
+r = await call('garmin_readiness', {date: '2025-03-09'}); // new day, so no cached HRV answer
+globalThis.fetch = realFetch;
+assert.equal(r.rows[0].hrv_7d_avg_ms, null);
+assert.ok(r.missing.includes('hrv'));
+assert.equal(r.errors[0].part, 'hrv');
+assert.equal(r.rows[0].resting_hr_bpm, 52);
 
 console.log('SHAPE TESTS PASSED');
