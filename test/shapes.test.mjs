@@ -147,6 +147,22 @@ assert.ok(r.missing.includes('hrv'));
 assert.equal(r.errors[0].part, 'hrv');
 assert.equal(r.rows[0].resting_hr_bpm, 52);
 
+// FTP check: indoor rides only, FTP taken from Garmin's ride
+r = await call('garmin_ftp_check', {date: '2025-03-10'});
+assert.equal(r.rows[0].ftp_w, 270);
+assert.equal(r.rows[0].ftp_source, 'garmin');
+assert.equal(r.rows[0].rides_with_power, 1);
+assert.equal(r.rows[0].best_20min_w, 243);
+assert.equal(r.rows[0].ftp_estimate_20min_w, 231);
+assert.equal(r.rows[0].best_20min_pct_ftp, 90);
+assert.equal(r.rows[0].signal, 'efforts_below_ftp');
+assert.equal(r.rides[0].intensity_vs_ftp, 0.84);
+r = await call('garmin_ftp_check', {date: '2025-03-10', ftp_w: 220});
+assert.equal(r.rows[0].ftp_source, 'argument');
+assert.equal(r.rows[0].signal, 'ftp_likely_too_low');
+r = await call('garmin_ftp_check', {date: '2025-03-10', ftp_w: 300});
+assert.equal(r.rows[0].signal, 'no_threshold_effort');
+
 // a misspelled column is an error that names the real columns, not a silent null
 const bad = await worker.fetch(new Request('https://x.dev/mcp', {method: 'POST', headers: {authorization: 'Bearer ' + tok},
   body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'tools/call', params: {name: 'garmin_steps', arguments: {...R, fields: ['date', 'restingHeartRate']}}})}), env);

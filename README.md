@@ -109,6 +109,7 @@ endpoint in it. The readiness check combines several of them in one call.
 | --- | --- |
 | Activities | Activities in a date range: distance, time, pace, heart rate, time in each heart-rate zone, training effect and load. Rides with a power meter also get normalized power, best efforts (5 s to 60 min), work in kJ (average power x duration), TSS, IF and cadence in rpm. Takes Garmin's search filters. |
 | Readiness check | One call for a daily go / no-go check: HRV against your baseline, resting heart rate against its recent median, the last 3 nights of sleep, Body Battery, stress, and training load of the last 7 days against the 28-day average. Measured values and differences only, no verdict. |
+| FTP check | Does the FTP still fit? Best 5, 20 and 60 minute power of recent rides (indoor by default) against the FTP set in Garmin or one you give, threshold efforts counted, and a signal: likely too low, fits, efforts below FTP, or no threshold effort to judge by. |
 | Activity details | One activity in full, with laps and splits |
 | Activity workouts | The structured workout you followed in an activity, step by step |
 | Activity file (FIT) | The original file your watch recorded, as a download |
