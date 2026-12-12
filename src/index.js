@@ -785,6 +785,101 @@ async function readiness(args, env) {
   return {rows: [row], recent_nights: nights.slice(0, 3), recent_activities: recent, missing, errors, notes, baseline_days: baseDays};
 }
 
+// ---------- FTP check ----------
+
+// Looks for a key anywhere in a Garmin answer (the activity detail nests it).
+function findKey(obj, key, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 4) return undefined;
+  if (key in obj && obj[key] != null) return obj[key];
+  for (const v of Object.values(obj)) { const f = findKey(v, key, depth + 1); if (f !== undefined) return f; }
+  return undefined;
+}
+const isRide = (t) => /cycling|ride|biking/.test(t || '');
+const isIndoorRide = (t) => /indoor|virtual/.test(t || '');
+
+// Does the FTP still fit? Compares the best efforts of recent rides with the FTP.
+// It measures and names a signal; the advice is left to the assistant.
+async function ftpCheck(args, env) {
+  const date = oneDay(args, env);
+  const weeks = Math.min(Math.max(Number(args.weeks) || 8, 2), 26);
+  const indoorOnly = args.indoor_only !== false;
+  const start = isoDay(dayMs(date) - (weeks * 7 - 1) * DAY);
+  const all = [];
+  while (all.length < 400) {
+    const page = await garmin(env, '/activitylist-service/activities/search/activities', {startDate: start, endDate: date, start: all.length, limit: 100, sortOrder: 'desc', excludeChildren: false});
+    const list = Array.isArray(page) ? page : [];
+    all.push(...list);
+    if (list.length < 100) break;
+  }
+  const raw = all.filter((a) => isRide(a.activityType && a.activityType.typeKey) && Number(a.avgPower) > 0);
+  const rides = raw.map(slimActivity);
+  const notes = [], missing = [];
+
+  // FTP: the argument, else the one Garmin used on the latest ride with power.
+  let ftp = num(args.ftp_w), ftpSource = ftp ? 'argument' : null, garminFtp = null;
+  const latest = raw.slice().sort((a, b) => String(b.startTimeLocal).localeCompare(String(a.startTimeLocal)))[0];
+  if (latest) {
+    garminFtp = num(findKey(latest, 'functionalThresholdPower'));
+    if (garminFtp == null) {
+      try { garminFtp = num(findKey(await garmin(env, `/activity-service/activity/${Number(latest.activityId)}`), 'functionalThresholdPower')); }
+      catch { notes.push('Could not read the FTP Garmin uses.'); }
+    }
+  }
+  if (!ftp && garminFtp) { ftp = garminFtp; ftpSource = 'garmin'; }
+  if (!ftp) missing.push('ftp');
+
+  const indoor = rides.filter((r) => isIndoorRide(r.type)), outdoor = rides.filter((r) => !isIndoorRide(r.type));
+  const scope = indoorOnly ? indoor : rides;
+  if (indoorOnly && !indoor.length) missing.push('indoor_rides');
+  if (!rides.length) missing.push('rides_with_power');
+
+  const best = (xs, f) => xs.reduce((b, r) => (r[f] > 0 && (!b || r[f] > b[f]) ? r : b), null);
+  const pct = (w) => (w && ftp ? rnd((w / ftp) * 100, 1) : null);
+  const b20 = best(scope, 'max_avg_power_20min_w'), b60 = best(scope, 'max_avg_power_60min_w'), b5 = best(scope, 'max_avg_power_5min_w');
+  const b20out = best(outdoor, 'max_avg_power_20min_w');
+  const est = b20 ? Math.round(b20.max_avg_power_20min_w * 0.95) : null;
+  const ifOf = (r) => (ftp && r.normalized_power_w ? r.normalized_power_w / ftp : null);
+  const thresholdRides = ftp ? scope.filter((r) => r.max_avg_power_20min_w >= 0.9 * ftp) : [];
+  const fullRides = ftp ? scope.filter((r) => r.max_avg_power_20min_w >= 0.98 * ftp) : [];
+  const overRides = ftp ? scope.filter((r) => r.duration_s >= 2700 && ifOf(r) >= 1) : [];
+  const lastThreshold = thresholdRides.map((r) => dayOf(r.start_local)).sort().at(-1) || null;
+  const since = (d) => (d ? Math.round((dayMs(date) - dayMs(d)) / DAY) : null);
+
+  let signal = null;
+  if (!ftp || !scope.length) signal = null;
+  else if ((est && est >= ftp * 1.02) || (b60 && b60.max_avg_power_60min_w >= ftp * 0.98) || overRides.length) signal = 'ftp_likely_too_low';
+  else if (fullRides.length) signal = 'ftp_fits';
+  else if (thresholdRides.length) signal = 'efforts_below_ftp';
+  else signal = 'no_threshold_effort';
+
+  const row = {
+    date, weeks, scope: indoorOnly ? 'indoor' : 'all_rides',
+    ftp_w: ftp, ftp_source: ftpSource, ftp_garmin_w: garminFtp,
+    rides_with_power: scope.length, indoor_rides: indoor.length, outdoor_rides: outdoor.length,
+    best_20min_w: b20 ? b20.max_avg_power_20min_w : null, best_20min_date: b20 ? dayOf(b20.start_local) : null, best_20min_pct_ftp: pct(b20 && b20.max_avg_power_20min_w),
+    ftp_estimate_20min_w: est, ftp_estimate_pct_ftp: pct(est),
+    best_60min_w: b60 ? b60.max_avg_power_60min_w : null, best_60min_pct_ftp: pct(b60 && b60.max_avg_power_60min_w),
+    best_5min_w: b5 ? b5.max_avg_power_5min_w : null, best_5min_pct_ftp: pct(b5 && b5.max_avg_power_5min_w),
+    best_20min_outdoor_w: b20out ? b20out.max_avg_power_20min_w : null,
+    rides_20min_over_90pct_ftp: ftp ? thresholdRides.length : null,
+    rides_20min_over_98pct_ftp: ftp ? fullRides.length : null,
+    rides_45min_np_over_ftp: ftp ? overRides.length : null,
+    last_threshold_effort_date: lastThreshold, days_since_threshold_effort: since(lastThreshold),
+    signal,
+  };
+  const recent = scope.slice().sort((a, b) => String(b.start_local).localeCompare(String(a.start_local))).slice(0, 20).map((r) => ({
+    start_local: r.start_local, type: r.type, name: r.name, duration_min: r.duration_s == null ? null : rnd(r.duration_s / 60, 0),
+    avg_power_w: r.avg_power_w, normalized_power_w: r.normalized_power_w, intensity_vs_ftp: rnd(ifOf(r), 2),
+    best_5min_w: r.max_avg_power_5min_w, best_20min_w: r.max_avg_power_20min_w, best_60min_w: r.max_avg_power_60min_w,
+    avg_hr_bpm: r.avg_hr_bpm, max_hr_bpm: r.max_hr_bpm, garmin_tss: r.training_stress_score}));
+  notes.push(
+    'signal: ftp_likely_too_low = 95 % of the best 20 min is at least 2 % above FTP, or the best 60 min reaches 98 % of FTP, or a ride of 45 min or more had normalized power at or above FTP. ftp_fits = a 20-min effort reached 98 % of FTP. efforts_below_ftp = hard 20-min efforts (90-98 % of FTP) but none at FTP: either not ridden all-out, or FTP set too high. no_threshold_effort = no 20-min effort reached 90 % of FTP, so these rides cannot judge the FTP.',
+    'Best efforts are Garmin\'s per-ride peaks; 95 % of the best 20 min is only an FTP estimate if those 20 minutes were ridden all-out.',
+  );
+  if (indoorOnly) notes.push('Indoor rides only (indoor_cycling, virtual rides). best_20min_outdoor_w is shown for comparison; outdoor power is often higher.');
+  return {rows: [row], rides: recent, missing, notes};
+}
+
 // ---------- tools ----------
 
 const TOOLS = [
@@ -854,6 +949,18 @@ const TOOLS = [
       baseline_days: {type: 'integer', minimum: 7, maximum: 90, description: 'Days before the check day used for the resting heart-rate and stress baseline (default 30).'},
     }, additionalProperties: false},
     run: readiness,
+  },
+  {
+    name: 'garmin_ftp_check',
+    title: 'FTP check',
+    description: 'Use this when asked whether the FTP still fits, whether an FTP test is due, or for indoor training zones. Compares the best 5, 20 and 60 minute power of recent rides (indoor rides by default) with the FTP, counts threshold efforts, and gives a signal: ftp_likely_too_low, ftp_fits, efforts_below_ftp or no_threshold_effort. FTP is taken from ftp_w, else from the FTP Garmin used on the latest ride. Measures only; the advice is left to you.',
+    inputSchema: {type: 'object', properties: {
+      date: dayArg('Last day to look at, YYYY-MM-DD. Defaults to today.'),
+      weeks: {type: 'integer', minimum: 2, maximum: 26, description: 'Weeks to look back (default 8).'},
+      ftp_w: {type: 'number', minimum: 50, maximum: 600, description: 'FTP in watts to check. Defaults to the FTP set in Garmin.'},
+      indoor_only: {type: 'boolean', description: 'Only indoor and virtual rides (default true). false uses all rides with power.'},
+    }, additionalProperties: false},
+    run: ftpCheck,
   },
   {
     name: 'garmin_daily_summary',
