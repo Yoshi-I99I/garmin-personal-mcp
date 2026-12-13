@@ -147,6 +147,14 @@ assert.ok(r.missing.includes('hrv'));
 assert.equal(r.errors[0].part, 'hrv');
 assert.equal(r.rows[0].resting_hr_bpm, 52);
 
+// morning check: only the first call that finds the night says first
+r = await call('garmin_readiness', {date: '2025-03-10', morning_check: true});
+assert.equal(r.rows[0].morning_check_first, true);
+r = await call('garmin_readiness', {date: '2025-03-10', morning_check: true});
+assert.equal(r.rows[0].morning_check_first, false);
+r = await call('garmin_readiness', {date: '2025-03-10'});
+assert.equal(r.rows[0].morning_check_first, undefined);
+
 // FTP check: indoor rides only, FTP taken from Garmin's ride
 r = await call('garmin_ftp_check', {date: '2025-03-10'});
 assert.equal(r.rows[0].ftp_w, 270);
