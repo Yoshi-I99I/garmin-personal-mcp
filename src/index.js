@@ -782,6 +782,18 @@ async function readiness(args, env) {
   ];
   if (noLoad) notes.push(`${noLoad} activit${noLoad === 1 ? 'y has' : 'ies have'} no Garmin training load and count as 0.`);
   if (acts.length >= 100) notes.push('More than 100 activities in 28 days; only the latest 100 are counted.');
+  // For an automatic morning check that runs several times: says whether this is the first call that saw last night's sleep.
+  if (args.morning_check === true) {
+    const key = `morning:${date}`;
+    if (!lastNight) row.morning_check_first = null;
+    else {
+      const seen = await env.OAUTH_KV.get(key);
+      row.morning_check_first = !seen;
+      row.morning_check_first_at = seen || new Date().toISOString();
+      if (!seen) await env.OAUTH_KV.put(key, row.morning_check_first_at, {expirationTtl: 3 * 86400});
+    }
+    notes.push('morning_check_first is true only for the first morning_check call that found last night\'s sleep; later calls that day get false. It is null while the sleep data is missing.');
+  }
   return {rows: [row], recent_nights: nights.slice(0, 3), recent_activities: recent, missing, errors, notes, baseline_days: baseDays};
 }
 
@@ -947,6 +959,7 @@ const TOOLS = [
     inputSchema: {type: 'object', properties: {
       date: dayArg('Day to check, YYYY-MM-DD. Defaults to today.'),
       baseline_days: {type: 'integer', minimum: 7, maximum: 90, description: 'Days before the check day used for the resting heart-rate and stress baseline (default 30).'},
+      morning_check: {type: 'boolean', description: 'Only for the automatic morning check: adds morning_check_first, true for the first such call of the day that finds last night\'s sleep, false after that.'},
     }, additionalProperties: false},
     run: readiness,
   },
