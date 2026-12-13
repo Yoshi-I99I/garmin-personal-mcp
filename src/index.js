@@ -991,7 +991,7 @@ function decoupling(sm) {
 async function analyseRide(env, a, ftpArg) {
   const id = Number(a.activityId);
   const ftp = num(ftpArg) || num(findKey(a, 'functionalThresholdPower'));
-  const key = `ride:v1:${id}:${ftp || 0}`;
+  const key = `ride:v2:${id}:${ftp || 0}`;
   const cached = await env.OAUTH_KV.get(key, 'json');
   if (cached) return cached;
   const s = slimActivity(a);
@@ -1006,7 +1006,8 @@ async function analyseRide(env, a, ftpArg) {
   let intervals = [];
   if (sm.length >= 60 && sm.some((x) => x.p > 0)) {
     intervals = ftp ? findIntervals(sm, ftp) : [];
-    row.kind = intervals.length ? 'intervals' : 'steady';
+    // Without an FTP, intervals cannot be told apart, so the ride is not classified at all.
+    row.kind = !ftp ? null : intervals.length ? 'intervals' : 'steady';
     if (intervals.length) {
       const t = intervals.reduce((x, i) => x + i.duration_s, 0);
       row.intervals_count = intervals.length;
@@ -1017,7 +1018,8 @@ async function analyseRide(env, a, ftpArg) {
       row.first_interval_hr_bpm = f.avg_hr_bpm; row.last_interval_hr_bpm = l.avg_hr_bpm;
       row.interval_hr_rise_bpm = f.avg_hr_bpm != null && l.avg_hr_bpm != null ? l.avg_hr_bpm - f.avg_hr_bpm : null;
       row.interval_power_change_pct = intervals.length > 1 && f.avg_power_w ? rnd((l.avg_power_w / f.avg_power_w - 1) * 100, 1) : null;
-    } else {
+    } else if (ftp && !(s.normalized_power_w && s.avg_power_w && s.normalized_power_w / s.avg_power_w > 1.1)) {
+      // Decoupling only means something on an even ride: not with stop-and-go or many surges (NP more than 10 % over average power).
       const d = decoupling(sm);
       if (d) Object.assign(row, {decoupling_pct: d.pct, first_half_w: d.first_half_w, first_half_hr: d.first_half_hr, second_half_w: d.second_half_w, second_half_hr: d.second_half_hr});
     }
@@ -1053,10 +1055,17 @@ async function rideAnalysis(args, env) {
     const cap = 25;
     if (list.length > cap) { notes.push(`${list.length} rides found; only the latest ${cap} are analysed. Use a shorter date range for the rest.`); list = list.slice(0, cap); }
   }
+  // The activity list carries no FTP; take the one Garmin stored with the latest ride's full record.
+  let ftp = num(args.ftp_w);
+  if (!ftp && list.length) {
+    ftp = num(findKey(list[0], 'functionalThresholdPower'));
+    if (!ftp) { try { ftp = num(findKey(await garmin(env, `/activity-service/activity/${Number(list[0].activityId)}`), 'functionalThresholdPower')); } catch { ftp = null; } }
+    if (!ftp) notes.push('No FTP was given and Garmin has none stored, so intervals and decoupling are left empty. Pass ftp_w.');
+  }
   const rows = [], intervals = [], errors = [];
   for (const a of list) {
     try {
-      const r = await analyseRide(env, a, args.ftp_w);
+      const r = await analyseRide(env, a, ftp);
       rows.push(r.row);
       if (list.length === 1 || args.include_intervals) intervals.push(...r.intervals.map((i) => ({activity_id: r.row.activity_id, ...i})));
     } catch (e) { errors.push({activity_id: Number(a.activityId), error: e instanceof UserError ? e.message : 'Garmin request failed.'}); }
@@ -1066,8 +1075,8 @@ async function rideAnalysis(args, env) {
   notes.push(
     'Intervals: stretches where the 30-second average power stays at or above 80 % of FTP for at least a minute (short dips under 20 s are bridged). Very short on/off sets such as 30/30 show up as one block with their average power.',
     'interval_hr_rise_bpm: average heart rate of the last interval minus the first. interval_power_change_pct: last interval\'s power against the first.',
-    'decoupling_pct (Pw:HR) only for steady rides without intervals and at least 40 minutes: power per heartbeat in the first half against the second half, after a 10-minute warm-up. Under 5 % is usually read as a solid aerobic base.',
-    'FTP is ftp_w if given, else the FTP Garmin stored with the ride.',
+    'decoupling_pct (Pw:HR) only for steady rides without intervals, at least 40 minutes and even pacing (NP at most 10 % over average power): power per heartbeat in the first half against the second half, after a 10-minute warm-up. Under 5 % is usually read as a solid aerobic base.',
+    'FTP is ftp_w if given, else the FTP Garmin stored with the latest ride.',
   );
   return {rows: pick(rows, args.fields), intervals, errors, notes};
 }
