@@ -690,7 +690,7 @@ async function readiness(args, env) {
   const parts = {
     hrv: () => garmin(env, `/hrv-service/hrv/daily/${back(6)}/${date}`),
     daily: () => garmin(env, '/usersummary-service/v2/dailysummaries', {startDate: back(baseDays), endDate: date}),
-    sleep: () => garmin(env, '/sleep-service/sleep/dailySleepSummariesByDate', {startDate: back(6), endDate: date}),
+    sleep: () => garmin(env, '/sleep-service/sleep/dailySleepSummariesByDate', {startDate: back(Math.min(baseDays, 30)), endDate: date}),
     activities: () => garmin(env, '/activitylist-service/activities/search/activities', {startDate: back(27), endDate: date, start: 0, limit: 100, sortOrder: 'desc', excludeChildren: false}),
   };
   const names = Object.keys(parts);
@@ -730,6 +730,14 @@ async function readiness(args, env) {
     .map((n) => ({date: n.calendarDate, sleep_h: n.sleepTimeSeconds == null ? null : rnd(n.sleepTimeSeconds / 3600, 2), sleep_score: n.sleepScores && n.sleepScores.overall ? n.sleepScores.overall.value ?? null : null,
       deep_h: n.deepSleepSeconds == null ? null : rnd(n.deepSleepSeconds / 3600, 2), rem_h: n.remSleepSeconds == null ? null : rnd(n.remSleepSeconds / 3600, 2), avg_sleep_stress: rnd(n.avgSleepStress, 0)}));
   const lastNight = nights.find((n) => n.date === date) || null;
+  // Early-warning signs of an infection: sleeping values of last night against the median of the nights before.
+  const rawNights = (Array.isArray(got.sleep) ? got.sleep : []).filter((n) => n.calendarDate <= date);
+  const rawLast = rawNights.find((n) => n.calendarDate === date) || null, rawBefore = rawNights.filter((n) => n.calendarDate < date);
+  const sleepVal = (k) => {
+    const v = rawLast ? num(rawLast[k]) : null, b = median(rawBefore.map((n) => num(n[k])));
+    return {v, b: b == null ? null : rnd(b, 1), d: v != null && b != null ? rnd(v - b, 1) : null};
+  };
+  const sResp = sleepVal('averageRespirationValue'), sHr = sleepVal('avgHeartRate'), sSpo2 = sleepVal('averageSpO2Value');
   const last3 = nights.slice(0, 3).filter((n) => n.sleep_h != null);
   if (!lastNight) missing.push('sleep_last_night');
 
@@ -771,13 +779,31 @@ async function readiness(args, env) {
     training_hours_7d: got.activities === undefined ? null : rnd(in7.reduce((t, a) => t + (a.duration_s || 0), 0) / 3600, 1),
     rest_days_7d: got.activities === undefined ? null : 7 - activeDays.size,
     last_activity_date: acts.length ? dayOf(acts.map((a) => a.start_local).sort().at(-1)) : null,
+    sleep_respiration_brpm: sResp.v,
+    sleep_respiration_baseline_brpm: sResp.b,
+    sleep_respiration_delta_brpm: sResp.d,
+    sleep_hr_bpm: sHr.v,
+    sleep_hr_baseline_bpm: sHr.b,
+    sleep_hr_delta_bpm: sHr.d,
+    sleep_spo2_pct: sSpo2.v,
+    sleep_spo2_baseline_pct: sSpo2.b,
+    sleep_spo2_delta_pct: sSpo2.d,
   };
+  const signs = [];
+  if (row.resting_hr_delta_bpm != null && row.resting_hr_delta_bpm >= 3) signs.push('resting_hr_up');
+  if (row.hrv_last_night_vs_baseline === 'below') signs.push('hrv_low');
+  if (sHr.d != null && sHr.d >= 3) signs.push('sleep_hr_up');
+  if (sResp.d != null && sResp.d >= 1) signs.push('respiration_up');
+  if (sSpo2.d != null && sSpo2.d <= -2) signs.push('spo2_down');
+  row.illness_signs = signs;
+  row.illness_sign_count = rawLast ? signs.length : null;
   const recent = in7.sort((a, b) => String(a.start_local).localeCompare(String(b.start_local))).map((a) => ({
     start_local: a.start_local, type: a.type, name: a.name, duration_min: a.duration_s == null ? null : rnd(a.duration_s / 60, 0), training_load: a.training_load,
     aerobic_te: a.aerobic_training_effect, anaerobic_te: a.anaerobic_training_effect, avg_hr_bpm: a.avg_hr_bpm, normalized_power_w: a.normalized_power_w, training_stress_score: a.training_stress_score}));
   const notes = [
     `Resting heart-rate baseline: median of the ${baseDays} days before ${rhrDate}. Stress baseline: mean of the same window.`,
     'Training load is Garmin\'s own per-activity load; the ratio compares the last 7 days with the weekly average of the last 28 days (both include the last 7 days).',
+    'illness_signs lists early-warning signs of an infection (they often show 1-2 days before symptoms): resting_hr_up (resting HR 3 bpm or more over baseline), hrv_low (last night under the HRV baseline), sleep_hr_up (sleeping HR 3 bpm or more over the median of the previous nights), respiration_up (sleeping breathing rate 1 breath/min or more over that median), spo2_down (sleeping SpO2 2 points or more under that median). Several at once is the warning; one alone is common.',
     'Sleep and HRV are dated by the day you woke up. Garmin\'s Personal API has no Training Readiness or Training Status, so neither is included.',
   ];
   if (noLoad) notes.push(`${noLoad} activit${noLoad === 1 ? 'y has' : 'ies have'} no Garmin training load and count as 0.`);
@@ -892,6 +918,160 @@ async function ftpCheck(args, env) {
   return {rows: [row], rides: recent, missing, notes};
 }
 
+// ---------- ride analysis ----------
+
+// Turns Garmin's activity details (one row of metrics per sample) into [{t, p, hr}] with t in seconds from the start.
+function rideSamples(details) {
+  const desc = details && Array.isArray(details.metricDescriptors) ? details.metricDescriptors : [];
+  const idx = (k) => { const d = desc.find((x) => x && x.key === k); return d ? d.metricsIndex : -1; };
+  const iP = idx('directPower'), iH = idx('directHeartRate'), iD = idx('sumDuration'), iT = idx('directTimestamp');
+  const rows = details && Array.isArray(details.activityDetailMetrics) ? details.activityDetailMetrics : [];
+  if (iP < 0 || (iD < 0 && iT < 0)) return [];
+  const out = [];
+  let t0 = null;
+  for (const r of rows) {
+    const m = r && Array.isArray(r.metrics) ? r.metrics : null;
+    if (!m) continue;
+    let t = iD >= 0 ? num(m[iD]) : null;
+    if (t == null && iT >= 0 && num(m[iT]) != null) { if (t0 == null) t0 = num(m[iT]); t = (num(m[iT]) - t0) / 1000; }
+    if (t == null) continue;
+    out.push({t, p: num(m[iP]) ?? 0, hr: iH >= 0 ? num(m[iH]) : null});
+  }
+  out.sort((a, b) => a.t - b.t);
+  // Each sample stands for the time until the next one, at most 10 s (longer gaps are pauses).
+  out.forEach((x, i) => { x.dt = i + 1 < out.length ? Math.min(Math.max(out[i + 1].t - x.t, 0), 10) : 1; });
+  return out;
+}
+const wMean = (xs, f) => { let s = 0, w = 0; for (const x of xs) { const v = f(x); if (v != null) { s += v * x.dt; w += x.dt; } } return w ? s / w : null; };
+
+// Work intervals: stretches where the 30-second average power stays at or above 80 % of FTP for at least a minute.
+function findIntervals(sm, ftp) {
+  const n = sm.length, smooth = new Array(n);
+  let lo = 0, hi = 0, sp = 0, sw = 0;
+  for (let i = 0; i < n; i++) {
+    while (hi < n && sm[hi].t <= sm[i].t + 15) { sp += sm[hi].p * sm[hi].dt; sw += sm[hi].dt; hi++; }
+    while (sm[lo].t < sm[i].t - 15) { sp -= sm[lo].p * sm[lo].dt; sw -= sm[lo].dt; lo++; }
+    smooth[i] = sw ? sp / sw : 0;
+  }
+  const on = 0.8 * ftp, runs = [];
+  let cur = null;
+  for (let i = 0; i < n; i++) {
+    if (smooth[i] >= on) { if (cur && sm[i].t - sm[cur.b].t <= 20) cur.b = i; else { if (cur) runs.push(cur); cur = {a: i, b: i}; } }
+  }
+  if (cur) runs.push(cur);
+  // The 30-second average blurs the edges: move them to where the raw power crosses the line, at most 15 s either way.
+  for (const r of runs) {
+    const t0 = sm[r.a].t, t1 = sm[r.b].t;
+    while (r.a > 0 && sm[r.a - 1].p >= on && t0 - sm[r.a - 1].t <= 15) r.a--;
+    while (r.b + 1 < n && sm[r.b + 1].p >= on && sm[r.b + 1].t - t1 <= 15) r.b++;
+    while (r.a < r.b && sm[r.a].p < on && sm[r.a].t - t0 < 15) r.a++;
+    while (r.b > r.a && sm[r.b].p < on && t1 - sm[r.b].t < 15) r.b--;
+  }
+  return runs.map(({a, b}) => sm.slice(a, b + 1)).filter((xs) => xs.reduce((s, x) => s + x.dt, 0) >= 60).map((xs, k) => {
+    const dur = xs.reduce((s, x) => s + x.dt, 0), p = wMean(xs, (x) => x.p), hr = wMean(xs, (x) => x.hr);
+    const tail = xs.filter((x) => x.t >= xs.at(-1).t - 30);
+    return {interval: k + 1, start_min: rnd(xs[0].t / 60, 1), duration_s: Math.round(dur), avg_power_w: rnd(p, 0), pct_ftp: rnd((p / ftp) * 100, 0),
+      avg_hr_bpm: rnd(hr, 0), end_hr_bpm: rnd(wMean(tail, (x) => x.hr), 0), max_hr_bpm: xs.reduce((m, x) => (x.hr != null && x.hr > m ? x.hr : m), 0) || null};
+  });
+}
+
+// Aerobic decoupling (Pw:HR) of a steady ride: power per heartbeat in the first half against the second half, after a 10-minute warm-up.
+function decoupling(sm) {
+  const xs = sm.filter((x) => x.t >= 600 && x.hr != null && x.hr > 0);
+  const total = xs.reduce((s, x) => s + x.dt, 0);
+  if (total < 1800) return null;
+  let acc = 0, cut = xs.length;
+  for (let i = 0; i < xs.length; i++) { acc += xs[i].dt; if (acc >= total / 2) { cut = i + 1; break; } }
+  const a = xs.slice(0, cut), b = xs.slice(cut);
+  const ra = wMean(a, (x) => x.p) / wMean(a, (x) => x.hr), rb = wMean(b, (x) => x.p) / wMean(b, (x) => x.hr);
+  if (!ra || !rb) return null;
+  return {pct: rnd((ra / rb - 1) * 100, 1), first_half_w: rnd(wMean(a, (x) => x.p), 0), first_half_hr: rnd(wMean(a, (x) => x.hr), 0), second_half_w: rnd(wMean(b, (x) => x.p), 0), second_half_hr: rnd(wMean(b, (x) => x.hr), 0)};
+}
+
+async function analyseRide(env, a, ftpArg) {
+  const id = Number(a.activityId);
+  const ftp = num(ftpArg) || num(findKey(a, 'functionalThresholdPower'));
+  const key = `ride:v1:${id}:${ftp || 0}`;
+  const cached = await env.OAUTH_KV.get(key, 'json');
+  if (cached) return cached;
+  const s = slimActivity(a);
+  const row = {activity_id: id, start_local: s.start_local, name: s.name, type: s.type, duration_min: s.duration_s == null ? null : rnd(s.duration_s / 60, 0),
+    ftp_w: ftp || null, avg_power_w: s.avg_power_w, normalized_power_w: s.normalized_power_w, intensity_factor: ftp && s.normalized_power_w ? rnd(s.normalized_power_w / ftp, 2) : null,
+    avg_hr_bpm: s.avg_hr_bpm, work_kj: s.work_kj, calories_kcal: s.calories_kcal, kind: null, intervals_count: null, interval_time_min: null, intervals_avg_power_w: null, intervals_pct_ftp: null,
+    first_interval_hr_bpm: null, last_interval_hr_bpm: null, interval_hr_rise_bpm: null, interval_power_change_pct: null,
+    decoupling_pct: null, first_half_w: null, first_half_hr: null, second_half_w: null, second_half_hr: null, samples: 0};
+  const details = await garmin(env, `/activity-service/activity/${id}/details`, {maxChartSize: 4000, maxPolylineSize: 0});
+  const sm = rideSamples(details);
+  row.samples = sm.length;
+  let intervals = [];
+  if (sm.length >= 60 && sm.some((x) => x.p > 0)) {
+    intervals = ftp ? findIntervals(sm, ftp) : [];
+    row.kind = intervals.length ? 'intervals' : 'steady';
+    if (intervals.length) {
+      const t = intervals.reduce((x, i) => x + i.duration_s, 0);
+      row.intervals_count = intervals.length;
+      row.interval_time_min = rnd(t / 60, 1);
+      row.intervals_avg_power_w = rnd(intervals.reduce((x, i) => x + i.avg_power_w * i.duration_s, 0) / t, 0);
+      row.intervals_pct_ftp = rnd((row.intervals_avg_power_w / ftp) * 100, 0);
+      const f = intervals[0], l = intervals.at(-1);
+      row.first_interval_hr_bpm = f.avg_hr_bpm; row.last_interval_hr_bpm = l.avg_hr_bpm;
+      row.interval_hr_rise_bpm = f.avg_hr_bpm != null && l.avg_hr_bpm != null ? l.avg_hr_bpm - f.avg_hr_bpm : null;
+      row.interval_power_change_pct = intervals.length > 1 && f.avg_power_w ? rnd((l.avg_power_w / f.avg_power_w - 1) * 100, 1) : null;
+    } else {
+      const d = decoupling(sm);
+      if (d) Object.assign(row, {decoupling_pct: d.pct, first_half_w: d.first_half_w, first_half_hr: d.first_half_hr, second_half_w: d.second_half_w, second_half_hr: d.second_half_hr});
+    }
+  }
+  const out = {row, intervals};
+  // A finished ride doesn't change: keep the result for 30 days, but not today's rides (they may still sync).
+  if (sm.length && dayOf(s.start_local) < todayIn(env)) await env.OAUTH_KV.put(key, JSON.stringify(out), {expirationTtl: 30 * 86400}).catch(() => {});
+  return out;
+}
+
+// One ride in detail, or every ride with power in a date range.
+async function rideAnalysis(args, env) {
+  const notes = [];
+  let list;
+  if (args.activity_id != null) {
+    const id = activityId(args);
+    const a = await garmin(env, `/activity-service/activity/${id}`);
+    if (!a) throw userErr('No activity with that id.');
+    const sum = a.summaryDTO || {};
+    list = [{...a, activityId: id, activityName: a.activityName, activityType: a.activityTypeDTO || a.activityType, startTimeLocal: sum.startTimeLocal || a.startTimeLocal,
+      duration: sum.duration, avgPower: sum.averagePower, normPower: sum.normalizedPower, averageHR: sum.averageHR, calories: sum.calories,
+      functionalThresholdPower: findKey(a, 'functionalThresholdPower')}];
+  } else {
+    const {start, end} = dateRange(args, env, args.start_date ? 28 : 1, 366);
+    const all = [];
+    while (all.length < 400) {
+      const page = await garmin(env, '/activitylist-service/activities/search/activities', {startDate: start, endDate: end, start: all.length, limit: 100, sortOrder: 'desc', excludeChildren: false});
+      const pg = Array.isArray(page) ? page : [];
+      all.push(...pg);
+      if (pg.length < 100) break;
+    }
+    list = all.filter((a) => isRide(a.activityType && a.activityType.typeKey) && Number(a.avgPower) > 0 && Number(a.duration) >= (num(args.min_minutes) ?? 20) * 60);
+    const cap = 25;
+    if (list.length > cap) { notes.push(`${list.length} rides found; only the latest ${cap} are analysed. Use a shorter date range for the rest.`); list = list.slice(0, cap); }
+  }
+  const rows = [], intervals = [], errors = [];
+  for (const a of list) {
+    try {
+      const r = await analyseRide(env, a, args.ftp_w);
+      rows.push(r.row);
+      if (list.length === 1 || args.include_intervals) intervals.push(...r.intervals.map((i) => ({activity_id: r.row.activity_id, ...i})));
+    } catch (e) { errors.push({activity_id: Number(a.activityId), error: e instanceof UserError ? e.message : 'Garmin request failed.'}); }
+  }
+  if (!rows.length && errors.length) throw userErr(errors[0].error);
+  rows.sort((a, b) => String(a.start_local).localeCompare(String(b.start_local)));
+  notes.push(
+    'Intervals: stretches where the 30-second average power stays at or above 80 % of FTP for at least a minute (short dips under 20 s are bridged). Very short on/off sets such as 30/30 show up as one block with their average power.',
+    'interval_hr_rise_bpm: average heart rate of the last interval minus the first. interval_power_change_pct: last interval\'s power against the first.',
+    'decoupling_pct (Pw:HR) only for steady rides without intervals and at least 40 minutes: power per heartbeat in the first half against the second half, after a 10-minute warm-up. Under 5 % is usually read as a solid aerobic base.',
+    'FTP is ftp_w if given, else the FTP Garmin stored with the ride.',
+  );
+  return {rows: pick(rows, args.fields), intervals, errors, notes};
+}
+
 // ---------- tools ----------
 
 const TOOLS = [
@@ -974,6 +1154,25 @@ const TOOLS = [
       indoor_only: {type: 'boolean', description: 'Only indoor and virtual rides (default true). false uses all rides with power.'},
     }, additionalProperties: false},
     run: ftpCheck,
+  },
+  {
+    name: 'garmin_ride_analysis',
+    title: 'Ride analysis',
+    description: 'Use this to check a ride after training: finds the work intervals in the power data (count, power, % of FTP, heart rate of each, heart-rate rise from first to last, power fade) and, for steady rides, the aerobic decoupling (Pw:HR) between the first and second half. Give activity_id for one ride, or date (default today) or start_date/end_date for every ride with power in that range (latest 25). Measures only; the advice is left to you.',
+    inputSchema: {type: 'object', properties: {
+      activity_id: idArg(),
+      date: dayArg('One day, YYYY-MM-DD. Defaults to today when neither activity_id nor start_date is given.'),
+      start_date: {type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'First day of a range, YYYY-MM-DD.'},
+      end_date: {type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Last day of a range, YYYY-MM-DD. Defaults to today.'},
+      ftp_w: {type: 'number', minimum: 50, maximum: 600, description: 'FTP in watts. Defaults to the FTP Garmin stored with each ride.'},
+      min_minutes: {type: 'number', minimum: 0, maximum: 600, description: 'Only rides at least this long (default 20).'},
+      include_intervals: {type: 'boolean', description: 'Also list every interval when several rides are analysed (always listed for one ride).'},
+      fields: {type: 'array', items: {type: 'string'}, maxItems: 100, description: 'Optional: only return these columns (names as in a full answer).'},
+    }, additionalProperties: false},
+    async run(args, env) {
+      if (args.date && !args.start_date && args.activity_id == null) args = {...args, start_date: args.date, end_date: args.date};
+      return rideAnalysis(args, env);
+    },
   },
   {
     name: 'garmin_daily_summary',
