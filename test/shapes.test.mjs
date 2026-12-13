@@ -36,17 +36,29 @@ const fake = {
     {calendarDate: '2025-03-09', heartRate: {restingValue: 52}, stress: {avgLevel: 40}, bodyBattery: {maxValue: 75, minValue: 15}},
     {calendarDate: '2025-03-10', heartRate: {restingValue: 56}, stress: {avgLevel: 25}, bodyBattery: {maxValue: 60, minValue: 55}}]},
   '/sleep-service/sleep/dailySleepSummariesByDate': [
-    {calendarDate: '2025-03-08', sleepTimeSeconds: 28800, sleepScores: {overall: {value: 85}}},
-    {calendarDate: '2025-03-09', sleepTimeSeconds: 25200, sleepScores: {overall: {value: 75}}},
-    {calendarDate: '2025-03-10', sleepTimeSeconds: 21600, deepSleepSeconds: 3600, sleepScores: {overall: {value: 60}}}],
+    {calendarDate: '2025-03-08', sleepTimeSeconds: 28800, sleepScores: {overall: {value: 85}}, averageRespirationValue: 13, avgHeartRate: 53, averageSpO2Value: 96},
+    {calendarDate: '2025-03-09', sleepTimeSeconds: 25200, sleepScores: {overall: {value: 75}}, averageRespirationValue: 13.4, avgHeartRate: 55, averageSpO2Value: 97},
+    {calendarDate: '2025-03-10', sleepTimeSeconds: 21600, deepSleepSeconds: 3600, sleepScores: {overall: {value: 60}}, averageRespirationValue: 14.5, avgHeartRate: 58, averageSpO2Value: 95}],
   '/activitylist-service/activities/search/activities': [
     {activityId: 1, activityName: 'Sweet Spot', activityType: {typeKey: 'virtual_ride'}, startTimeLocal: '2025-03-09 18:00:00', duration: 3600, activityTrainingLoad: 120,
       avgPower: 210, normPower: 228, maxPower: 410, maxAvgPower_1200: 243, totalWork: 756000, trainingStressScore: 71.4, intensityFactor: 0.8444, functionalThresholdPower: 270,
       averageBikingCadenceInRevPerMinute: 89.6, maxBikingCadenceInRevPerMinute: 112, maxSpeed: 12.5, avgLeftBalance: 49.2},
     {activityId: 2, activityName: 'Padel', activityType: {typeKey: 'padel'}, startTimeLocal: '2025-03-06 19:00:00', duration: 5400, activityTrainingLoad: 80},
-    {activityId: 3, activityName: 'Gravel', activityType: {typeKey: 'gravel_cycling'}, startTimeLocal: '2025-02-20 10:00:00', duration: 7200, activityTrainingLoad: 200},
+    {activityId: 3, activityName: 'Gravel', activityType: {typeKey: 'gravel_cycling'}, startTimeLocal: '2025-02-20 10:00:00', duration: 7200, activityTrainingLoad: 200, avgPower: 180, functionalThresholdPower: 270},
     {activityId: 4, activityName: 'Walk', activityType: {typeKey: 'walking'}, startTimeLocal: '2025-02-15 10:00:00', duration: 1800}],
 };
+// Ride details: one metrics row per second. Ride 1: warm-up, 3 x 8 min at 240 W with rising heart rate, cool-down. Ride 3: steady 180 W.
+const detail = (secs) => ({metricDescriptors: [{metricsIndex: 0, key: 'sumDuration'}, {metricsIndex: 1, key: 'directPower'}, {metricsIndex: 2, key: 'directHeartRate'}],
+  activityDetailMetrics: secs.map(([t, p, hr]) => ({metrics: [t, p, hr]}))});
+const ride1 = [];
+for (let t = 0; t < 3600; t++) {
+  const k = t - 600, block = Math.floor(k / 600), inWork = k >= 0 && block < 3 && k % 600 < 480;
+  ride1.push([t, inWork ? 240 : 140, inWork ? 150 + block * 4 : 125]);
+}
+fake['/activity-service/activity/1/details'] = detail(ride1);
+fake['/activity-service/activity/3/details'] = detail(Array.from({length: 7200}, (_, t) => [t, 180, t < 600 ? 120 : t < 3900 ? 130 : 136]));
+fake['/activity-service/activity/1'] = {activityId: 1, activityName: 'Sweet Spot', activityTypeDTO: {typeKey: 'virtual_ride'},
+  summaryDTO: {startTimeLocal: '2025-03-09T18:00:00.0', duration: 3600, averagePower: 177, normalizedPower: 200, averageHR: 135}, userProfileDTO: {functionalThresholdPower: 270}};
 globalThis.fetch = async (url) => {
   const u = new URL(url);
   if (u.pathname.endsWith('/token')) return Response.json({access_token: 't'});
@@ -170,6 +182,35 @@ assert.equal(r.rows[0].ftp_source, 'argument');
 assert.equal(r.rows[0].signal, 'ftp_likely_too_low');
 r = await call('garmin_ftp_check', {date: '2025-03-10', ftp_w: 300});
 assert.equal(r.rows[0].signal, 'no_threshold_effort');
+
+// illness early-warning signs from last night's sleep against the nights before
+r = await call('garmin_readiness', {date: '2025-03-10', baseline_days: 7});
+assert.equal(r.rows[0].sleep_respiration_delta_brpm, 1.3); // 14.5 against median 13.2
+assert.equal(r.rows[0].sleep_hr_delta_bpm, 4);
+assert.equal(r.rows[0].sleep_spo2_delta_pct, -1.5);
+assert.deepEqual(r.rows[0].illness_signs, ['resting_hr_up', 'hrv_low', 'sleep_hr_up', 'respiration_up']);
+assert.equal(r.rows[0].illness_sign_count, 4);
+
+// ride analysis: intervals of one ride
+r = await call('garmin_ride_analysis', {activity_id: 1});
+let ra = r.rows[0];
+assert.equal(ra.kind, 'intervals');
+assert.equal(ra.ftp_w, 270);
+assert.equal(ra.intervals_count, 3);
+assert.equal(ra.intervals_avg_power_w, 240);
+assert.equal(ra.intervals_pct_ftp, 89);
+assert.equal(ra.interval_hr_rise_bpm, 8);
+assert.equal(ra.decoupling_pct, null);
+assert.equal(r.intervals.length, 3);
+assert.ok(Math.abs(r.intervals[0].duration_s - 480) <= 2, String(r.intervals[0].duration_s));
+assert.equal(r.intervals[2].avg_hr_bpm, 158);
+// every ride with power on a day range: the steady ride gets its decoupling
+r = await call('garmin_ride_analysis', {start_date: '2025-02-11', end_date: '2025-03-10'});
+assert.deepEqual(r.rows.map((x) => x.activity_id), [3, 1]);
+ra = r.rows[0];
+assert.equal(ra.kind, 'steady');
+assert.equal(ra.decoupling_pct, 4.6); // (180/130) / (180/136) - 1
+assert.equal(r.intervals.length, 0);
 
 // a misspelled column is an error that names the real columns, not a silent null
 const bad = await worker.fetch(new Request('https://x.dev/mcp', {method: 'POST', headers: {authorization: 'Bearer ' + tok},
